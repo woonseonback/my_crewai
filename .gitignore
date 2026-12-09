@@ -1,0 +1,19 @@
+﻿# 1. API 키 및 Google OAuth 보안 인증 파일 (절대 업로드 금지)
+.env
+gemini.env
+credentials.json
+token.json
+
+# 2. 파이썬 가상환경 및 캐시
+.venv/
+__pycache__/
+*.py[cod]
+
+# 3. 실행 로그 및 로컬 개인 데이터/산출물
+*.log
+contacts.xlsx
+meeting_agendas.json
+meeting_minutes.md
+meeting_minutes.docx
+strategy_topic_history.json
+strategy_reports/
