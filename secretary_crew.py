@@ -15,6 +15,8 @@ from dotenv import load_dotenv
 from docx import Document
 from docx.shared import Pt, RGBColor
 from docx.oxml.ns import qn
+from pypdf import PdfReader
+from pptx import Presentation
 
 BASE_DIR = Path(__file__).resolve().parent
 if (BASE_DIR / ".env").exists():
@@ -119,6 +121,10 @@ CONTACTS_EXCEL_FILE = BASE_DIR / "contacts.xlsx"
 REPORT_DIR = BASE_DIR / "strategy_reports"
 REPORT_DIR.mkdir(exist_ok=True)
 TOPIC_HISTORY_FILE = BASE_DIR / "strategy_topic_history.json"
+
+# 컴비네이션&유니온 기존 전략 자료 보관 폴더 (.docx, .pdf, .pptx, .md, .txt 파일 자동 참조)
+KNOWLEDGE_BASE_DIR = BASE_DIR / "strategy_knowledge_base"
+KNOWLEDGE_BASE_DIR.mkdir(exist_ok=True)
 
 CONTACTS_SHEET_ID = os.getenv("CONTACTS_SHEET_ID", "").strip()
 CONTACTS_SHEET_RANGE = "Sheet1!A:E"
@@ -819,6 +825,97 @@ def archive_and_record_minutes(
     )
 
 
+@tool("load_strategy_knowledge_base")
+def load_strategy_knowledge_base() -> str:
+    """
+    C:\\my_crewai\\strategy_knowledge_base 폴더에 보관된 기존 컴비네이션&유니온 전략 문서
+    (.docx, .pdf, .pptx, .md, .txt)와 최근 작성된 일일 전략 리포트 요약을 읽어와
+    현재 전략의 기준점(Baseline)으로 제공합니다.
+    """
+    collected_texts = []
+    supported_exts = (".md", ".txt", ".docx", ".pdf", ".pptx")
+
+    # 1. 지식 베이스 폴더 내 모든 지원 문서 읽기
+    for file_path in sorted(KNOWLEDGE_BASE_DIR.iterdir()):
+        if not file_path.is_file():
+            continue
+        suffix = file_path.suffix.lower()
+        if suffix not in supported_exts:
+            continue
+
+        text_content = ""
+        try:
+            if suffix in (".md", ".txt"):
+                try:
+                    text_content = file_path.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    text_content = file_path.read_text(encoding="cp949", errors="ignore")
+
+            elif suffix == ".docx":
+                doc = Document(str(file_path))
+                paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+                for table in doc.tables:
+                    for row in table.rows:
+                        row_vals = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                        if row_vals:
+                            paragraphs.append(" | ".join(row_vals))
+                text_content = "\n".join(paragraphs)
+
+            elif suffix == ".pdf":
+                reader = PdfReader(str(file_path))
+                pages_text = []
+                for page_idx, page in enumerate(reader.pages, 1):
+                    extracted = (page.extract_text() or "").strip()
+                    if extracted:
+                        pages_text.append(f"[p.{page_idx}] {extracted}")
+                text_content = "\n".join(pages_text)
+
+            elif suffix == ".pptx":
+                prs = Presentation(str(file_path))
+                slides_text = []
+                for slide_idx, slide in enumerate(prs.slides, 1):
+                    slide_lines = []
+                    for shape in slide.shapes:
+                        if shape.has_text_frame:
+                            for p in shape.text_frame.paragraphs:
+                                if p.text.strip():
+                                    slide_lines.append(p.text.strip())
+                        if shape.has_table:
+                            for row in shape.table.rows:
+                                row_vals = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                                if row_vals:
+                                    slide_lines.append(" | ".join(row_vals))
+                    # 발표자 노트(Notes)도 함께 추출
+                    if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                        note_txt = slide.notes_slide.notes_text_frame.text.strip()
+                        if note_txt:
+                            slide_lines.append(f"(발표자 노트: {note_txt})")
+                    if slide_lines:
+                        slides_text.append(f"[슬라이드 {slide_idx}]\n" + "\n".join(slide_lines))
+                text_content = "\n\n".join(slides_text)
+
+        except Exception as e:
+            text_content = f"(파일 읽기 오류: {e})"
+
+        if text_content.strip():
+            # 토큰 초과 방지를 위해 파일당 최대 4,000자까지 핵심 내용 발췌
+            collected_texts.append(f"=== [기존 전략 원문: {file_path.name}] ===\n{text_content[:4000]}")
+
+    # 2. 최근 생성된 전략 리포트 2건도 함께 참조해 연속성 유지
+    recent_reports = sorted(REPORT_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]
+    for rep in recent_reports:
+        rep_text = rep.read_text(encoding="utf-8")
+        collected_texts.append(f"=== [직전 생성 리포트: {rep.name}] ===\n{rep_text[:2500]}")
+
+    if not collected_texts:
+        return (
+            f"'{KNOWLEDGE_BASE_DIR}' 폴더에 아직 등록된 기존 전략 문서가 없습니다. "
+            "기존 기획서나 제안서(.docx, .pdf, .pptx, .md, .txt)를 넣어두시면 해당 내용을 기준으로 누적 고도화합니다."
+        )
+
+    return "\n\n".join(collected_texts)
+
+
 @tool("manage_strategy_topic_history")
 def manage_strategy_topic_history(action: str, topic_title: str = "", summary: str = "") -> str:
     """
@@ -894,21 +991,22 @@ schedule_secretary = Agent(
     verbose=True,
 )
 
-analyst_tools = [manage_strategy_topic_history, save_strategy_report_file]
+analyst_tools = [load_strategy_knowledge_base, manage_strategy_topic_history, save_strategy_report_file]
 if search_tool:
     analyst_tools.insert(0, search_tool)
 
 strategy_analyst = Agent(
     role="컴비네이션&유니온 전략 인텔리전스 수석 연구원",
     goal=(
-        "PG/VAN 가맹점 연합(2,400~2,500개 규모), 결제 연동 기금(0.5% 에스크로/적립), B2B 공동구매·복지몰, "
+        "strategy_knowledge_base 폴더에 보관된 기존 컴비네이션&유니온 전략 원문(.docx, .pdf, .pptx, .md, .txt)과 직전 리포트를 기준점으로 삼고, "
+        "PG/VAN 가맹점 연합, 결제 연동 기금(0.5% 에스크로/적립), B2B 공동구매·복지몰, "
         "가맹점 테스트베드 인큐베이팅, 분과위원회 거버넌스와 관련된 유사 이슈 및 최신 솔루션 동향을 매일 발굴해 "
-        "컴비네이션&유니온 전략 고도화 리포트(.md, .docx)를 작성하고 Google Drive에 자동 백업한다."
+        "기존 전략을 한 단계씩 누적 고도화하는 리포트(.md, .docx)를 작성하고 Google Drive에 자동 백업한다."
     ),
     backstory=(
         "당신은 한국 전자금융(PG/VAN/선불업)과 오프라인 가맹점 얼라이언스 비즈니스에 정통한 전략 컨설턴트입니다. "
-        "단순 뉴스 요약이 아니라 '우리 가맹점 연합과 분과위원회, 0.5% 기금 구조에 어떻게 적용할 것인가'라는 "
-        "구체적 실행 관점의 고도화 방안을 도출합니다."
+        "기존에 작성된 컴비네이션&유니온 전략 문서(기획서, PDF, PPT 발표자료 등)의 구조와 용어를 정확히 계승하면서, "
+        "외부 시장 동향과 직전 리포트의 인사이트를 결합해 실행 가능한 고도화 방안을 도출합니다."
     ),
     tools=analyst_tools,
     llm=gemini_llm,
@@ -1123,20 +1221,20 @@ def mode_daily_strategy_report(
 ):
     today_str = datetime.date.today().isoformat()
     search_instruction = (
-        "3. 웹 검색 도구(SerperDevTool)를 활용해 국내외 최신 사례, 핀테크/유통 솔루션, 시장 동향을 2~3회 검색하여 구체적인 근거를 확보하세요.\n"
+        "4. 웹 검색 도구(SerperDevTool)를 활용해 국내외 최신 사례, 핀테크/유통 솔루션, 시장 동향을 2~3회 검색하여 구체적인 근거를 확보하세요.\n"
         if search_tool
-        else "3. 보유한 전자금융·가맹점 연합·핀테크 산업 지식을 총동원해 구체적인 국내외 유사 사례와 솔루션 메커니즘을 도출하세요.\n"
+        else "4. 보유한 전자금융·가맹점 연합·핀테크 산업 지식을 총동원해 구체적인 국내외 유사 사례와 솔루션 메커니즘을 도출하세요.\n"
     )
 
     topic_selection_guide = (
-        f"2. 사용자가 지정한 오늘의 토픽 '{custom_topic}'을 중심으로 심층 분석을 진행하세요.\n"
+        f"3. 사용자가 지정한 오늘의 토픽 '{custom_topic}'을 중심으로 심층 분석을 진행하세요.\n"
         if custom_topic
         else (
-            "2. 기존 이력과 중복되지 않도록 아래 영역 중 오늘 가장 시의성 있는 1개 주제를 선정해 '오늘의 전략 토픽'을 만드세요:\n"
+            "3. 기존 전략 원문과 토픽 이력을 바탕으로 중복되지 않으면서도 기존 전략을 한 단계 발전시킬 수 있는 1개 주제를 선정해 '오늘의 전략 토픽'을 만드세요:\n"
             "   - 오프라인 가맹점 연합(얼라이언스) 및 PG/VAN 통합 수수료·정산 솔루션 동향\n"
             "   - 결제 연동 기금(0.5% 에스크로/상생펀드) 및 B2B 공동구매·복지몰 결합 사례\n"
             "   - 가맹점 네트워크를 활용한 신규 아이템 테스트베드(50개 매장 실증) 및 지분투자(SAFE 등) 인큐베이팅 모델\n"
-            "   - 다수 지사(14개)·분과위원회(5개 분과) 기반 플랫폼의 거버넌스 및 이탈 방지 락인(Lock-in) 전략\n"
+            "   - 다수 지사·분과위원회(5대 전문분과위원회) 기반 플랫폼의 거버넌스 및 이탈 방지 락인(Lock-in) 전략\n"
             "   - 전자금융(PG/선불업) 규제 변화 및 에스크로 자금 운용 컴플라이언스 동향\n"
         )
     )
@@ -1144,22 +1242,23 @@ def mode_daily_strategy_report(
     task_research = Task(
         description=(
             f"오늘 날짜는 {today_str}입니다.\n"
-            "1. 'manage_strategy_topic_history(action=\"list\")'를 호출해 기존에 다뤘던 토픽 목록을 먼저 확인하세요.\n"
+            "1. 먼저 'load_strategy_knowledge_base' 도구를 호출해 'strategy_knowledge_base' 폴더에 보관된 기존 컴비네이션&유니온 전략 원문(.docx, .pdf, .pptx, .md, .txt)과 직전 리포트의 핵심 구조·용어·진행 현황을 숙지하세요.\n"
+            "2. 'manage_strategy_topic_history(action=\"list\")'를 호출해 기존에 다뤘던 토픽 목록을 먼저 확인하세요.\n"
             f"{topic_selection_guide}"
             f"{search_instruction}"
-            "4. 선정한 토픽과 핵심 요약을 'manage_strategy_topic_history(action=\"add\")'로 기록하세요."
+            "5. 기존 전략 원문의 어느 부분을 어떻게 보완·업데이트·고도화할 것인지 연결 고리를 도출한 뒤, 선정한 토픽과 핵심 요약을 'manage_strategy_topic_history(action=\"add\")'로 기록하세요."
         ),
-        expected_output="오늘의 전략 토픽 제목, 선정 배경, 국내외 참조 사례 및 솔루션 조사 데이터",
+        expected_output="기존 전략 문서 핵심 요약, 오늘의 전략 토픽 제목, 국내외 참조 사례 및 기존 전략과의 누적 고도화 연결 포인트",
         agent=strategy_analyst,
     )
 
     task_report = Task(
         description=(
             "앞선 조사 결과를 바탕으로 대표이사 보고용 [컴비네이션&유니온 전략 고도화 일일 리포트]를 작성하세요.\n"
-            "리포트는 반드시 다음 5개 목차를 포함해야 합니다:\n"
-            "  1. 오늘의 전략 토픽 및 선정 배경\n"
+            "기존 전략 원문(strategy_knowledge_base)과 직전 리포트의 맥락을 반드시 인용하여 누적 고도화 관점으로 서술하며, 다음 5개 목차를 포함해야 합니다:\n"
+            "  1. 오늘의 전략 토픽 및 기존 전략 기준점(Baseline) 점검\n"
             "  2. 국내외 유사 이슈 및 참조 솔루션 동향 (구체적 기업/모델명 및 작동 방식)\n"
-            "  3. 컴비네이션&유니온 전략 접목 포인트 (가맹점 연합·분과위원회·0.5% 기금 구조 관점)\n"
+            "  3. 컴비네이션&유니온 기존 전략 보완 및 고도화 제안 (가맹점 연합·분과위원회·0.5% 기금 구조 업데이트 방안)\n"
             "  4. 단계별 실행 로드맵 및 기대 효과\n"
             "  5. 리스크 요인 및 사전 점검 사항\n"
             "작성 완료 후 'save_strategy_report_file' 도구로 마크다운(.md), Word(.docx) 저장 및 Google Drive 백업을 완료하고,\n"
@@ -1252,7 +1351,7 @@ def main_menu():
 
     while True:
         print("\n" + "=" * 72)
-        print("   🤖 AI 수석 비서 & 전략 인텔리전스 에이전트 (최종 통합 버전)")
+        print("   🤖 AI 수석 비서 & 전략 인텔리전스 에이전트 (PDF·PPTX 지식베이스 통합본)")
         print("   ※ 작업 진행 중 언제든 '0' 또는 'q' 입력 시 메인 메뉴로 복귀")
         print("=" * 72)
         print("  1. 새 안건 수동 상정 및 구글 캘린더 자동 반영")
@@ -1334,12 +1433,18 @@ def main_menu():
 
             elif choice == "9":
                 print("\n[9. 컴비네이션&유니온 전략 고도화 일일 리포트] (취소: 0 또는 q)")
+                kb_files = [
+                    f.name
+                    for f in KNOWLEDGE_BASE_DIR.iterdir()
+                    if f.is_file() and f.suffix.lower() in (".docx", ".pdf", ".pptx", ".md", ".txt")
+                ]
+                print(f"ℹ️ 현재 참조 중인 전략 원문({KNOWLEDGE_BASE_DIR.name}): {kb_files if kb_files else '없음 (폴더에 .docx/.pdf/.pptx/.md/.txt 파일을 넣으면 자동 참조됩니다)'}")
                 custom_t = prompt_or_back("특정 주제를 직접 지정하려면 입력 (엔터 시 AI가 신규 토픽 자동 발굴): ", default="")
                 g_choice = prompt_or_back("리포트 발송 대상 선택 (1: 임원진 / 2: 전직원, 엔터 시 기본 임원진): ", default="1")
                 target = "전직원" if g_choice == "2" else "임원진"
                 agenda_yn = prompt_or_back("핵심 과제를 차기 임원회의 안건에도 자동 상정할까요? (Y/n, 기본 Y): ", default="y").lower()
                 auto_ag = False if agenda_yn == "n" else True
-                print(f"\n⏳ 전략 인텔리전스 연구원이 동향을 분석하고 Word 생성·Drive 백업·메일 발송({target}) 중입니다...\n")
+                print(f"\n⏳ 기존 전략 원문과 최신 동향을 결합해 Word 생성·Drive 백업·메일 발송({target}) 중입니다...\n")
                 print(mode_daily_strategy_report(custom_topic=custom_t, auto_register_agenda=auto_ag, target_group=target))
 
             elif choice == "10":

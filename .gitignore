@@ -17,3 +17,6 @@ meeting_minutes.md
 meeting_minutes.docx
 strategy_topic_history.json
 strategy_reports/
+
+Add-Content -Path .gitignore -Value "`nstrategy_knowledge_base/`nkakao_inbox/"strategy_knowledge_base/
+kakao_inbox/
