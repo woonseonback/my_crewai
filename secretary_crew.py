@@ -12,7 +12,6 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 import pandas as pd
-import requests
 from dotenv import load_dotenv
 from docx import Document
 from docx.shared import Pt, RGBColor
@@ -133,7 +132,10 @@ def run_crew_with_fallback(agents: list, tasks: list):
 
 
 def _sanitize_text(text: str) -> str:
-    """PDF/PPTX 추출 시 포함될 수 있는 깨진 UTF-16 서로게이트 문자(\ud800~\udfff) 정제"""
+    """
+    PDF/PPTX 텍스트 추출 시 포함될 수 있는 깨진 UTF-16 서로게이트 문자와
+    인코딩 불가 문자를 안전하게 정제합니다.
+    """
     if not text:
         return ""
     cleaned = re.sub(r"[\ud800-\udfff]", "", text)
@@ -166,6 +168,7 @@ KNOWLEDGE_BASE_DIR.mkdir(exist_ok=True)
 CONTACTS_SHEET_ID = os.getenv("CONTACTS_SHEET_ID", "").strip()
 CONTACTS_SHEET_RANGE = "Sheet1!A:E"
 
+# Google Drive 백업 대상 폴더 ID (미설정 시 'AI_수석비서_백업' 폴더 자동 생성)
 GDRIVE_BACKUP_FOLDER_ID = os.getenv("GDRIVE_BACKUP_FOLDER_ID", "").strip()
 DEFAULT_GDRIVE_FOLDER_NAME = "AI_수석비서_백업"
 
@@ -220,8 +223,60 @@ def get_drive_service():
 
 
 # =========================================================
-# 2. Google Drive & Telegram 직접 전송 헬퍼
+# 2. 텔레그램 직접 전송 & Google Drive 백업 헬퍼
 # =========================================================
+def _send_text_to_telegram_direct(message_text: str) -> str:
+    """텔레그램 봇 폴링 없이 직접 텍스트 메시지를 전송합니다."""
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        return "텔레그램 전송 건너뜀 (.env에 TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_CHAT_ID 미설정)"
+
+    try:
+        import requests
+
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = {
+            "chat_id": chat_id,
+            "text": _sanitize_text(message_text)[:4000],
+            "parse_mode": "Markdown",
+        }
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.status_code == 200:
+            return "텔레그램 텍스트 브리핑 전송 완료"
+        return f"텔레그램 전송 오류({resp.status_code}): {resp.text[:200]}"
+    except Exception as e:
+        return f"텔레그램 전송 예외: {e}"
+
+
+def _send_file_to_telegram_direct(file_path: Path, caption: str = "") -> str:
+    """텔레그램 봇 폴링 없이 직접 문서(.docx 등)를 전송합니다."""
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        return "텔레그램 전송 건너뜀 (.env에 TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_CHAT_ID 미설정)"
+
+    if not file_path.exists():
+        return f"텔레그램 전송 실패: 파일 없음 ({file_path.name})"
+
+    try:
+        import requests
+
+        url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
+        with file_path.open("rb") as fp:
+            resp = requests.post(
+                url,
+                data={"chat_id": chat_id, "caption": _sanitize_text(caption)[:1000]},
+                files={"document": (file_path.name, fp)},
+                timeout=30,
+            )
+        if resp.status_code == 200:
+            return f"텔레그램 문서 전송 완료: {file_path.name}"
+        return f"텔레그램 전송 오류({resp.status_code}): {resp.text[:200]}"
+    except Exception as e:
+        return f"텔레그램 전송 예외: {e}"
+
+
 def _get_or_create_backup_folder(service) -> str:
     if GDRIVE_BACKUP_FOLDER_ID:
         return GDRIVE_BACKUP_FOLDER_ID
@@ -283,52 +338,6 @@ def upload_docx_to_gdrive(local_file_path: Path) -> str:
 
     except Exception as e:
         return f"Google Drive 업로드 오류({local_file_path.name}): {e}"
-
-
-def _send_text_to_telegram_direct(message_text: str) -> str:
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
-    if not bot_token or not chat_id:
-        return "텔레그램 전송 건너뜀 (.env에 TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_CHAT_ID 미설정)"
-
-    try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": _sanitize_text(message_text)[:4000],
-            "parse_mode": "Markdown",
-        }
-        resp = requests.post(url, json=payload, timeout=15)
-        if resp.status_code == 200:
-            return "텔레그램 텍스트 브리핑 전송 완료"
-        return f"텔레그램 전송 오류({resp.status_code}): {resp.text[:200]}"
-    except Exception as e:
-        return f"텔레그램 전송 예외: {e}"
-
-
-def _send_file_to_telegram_direct(file_path: Path, caption: str = "") -> str:
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
-    if not bot_token or not chat_id:
-        return "텔레그램 전송 건너뜀 (.env에 TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_CHAT_ID 미설정)"
-
-    if not file_path.exists():
-        return f"텔레그램 전송 실패: 파일 없음 ({file_path.name})"
-
-    try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-        with file_path.open("rb") as fp:
-            resp = requests.post(
-                url,
-                data={"chat_id": chat_id, "caption": _sanitize_text(caption)[:1000]},
-                files={"document": (file_path.name, fp)},
-                timeout=30,
-            )
-        if resp.status_code == 200:
-            return f"텔레그램 문서 전송 완료: {file_path.name}"
-        return f"텔레그램 전송 오류({resp.status_code}): {resp.text[:200]}"
-    except Exception as e:
-        return f"텔레그램 전송 예외: {e}"
 
 
 # =========================================================
@@ -487,10 +496,11 @@ def _extract_email_body(payload) -> str:
 
 
 # =========================================================
-# 5. 비서 및 전략 연구원 전용 Custom Tools
+# 5. 비서 및 전략 연구원 전용 Custom Tools (모든 함수 docstring 포함)
 # =========================================================
 @tool("calculate_next_meeting_dates")
 def calculate_next_meeting_dates() -> str:
+    """오늘 날짜를 기준으로 다음 '매월 첫째 주 월요일 전체직원회의'와 '매주 임원회의' 날짜(YYYY-MM-DD)를 계산합니다."""
     today = datetime.date.today()
 
     first_day_this_month = today.replace(day=1)
@@ -522,6 +532,7 @@ def calculate_next_meeting_dates() -> str:
 
 @tool("list_upcoming_events")
 def list_upcoming_events(days: int = 35) -> str:
+    """오늘부터 향후 지정된 일수(days) 동안의 구글 캘린더 일정을 조회합니다."""
     service = get_calendar_service()
     now = datetime.datetime.now(datetime.timezone.utc)
     time_min = now.isoformat()
@@ -560,6 +571,7 @@ def upsert_meeting_event(
     end_time: str,
     agenda_description: str,
 ) -> str:
+    """특정 날짜에 동일 제목의 정기 회의 일정이 있으면 안건 설명을 수정하고, 없으면 새 일정을 생성합니다."""
     service = get_calendar_service()
     day_start = f"{date_str}T00:00:00+09:00"
     day_end = f"{date_str}T23:59:59+09:00"
@@ -616,6 +628,7 @@ def create_personal_event(
     location: str = "",
     description: str = "",
 ) -> str:
+    """구글 캘린더에 일반 개인일정(미팅, 약속, 출장, 병원 등)을 신규 등록하고 동시간대 충돌 여부를 확인합니다."""
     service = get_calendar_service()
     start_iso = f"{date_str}T{start_time}+09:00"
     end_iso = f"{date_str}T{end_time}+09:00"
@@ -653,6 +666,7 @@ def create_personal_event(
 
 @tool("fetch_unread_agenda_emails")
 def fetch_unread_agenda_emails() -> str:
+    """Gmail 받은편지함에서 제목에 '[안건]'이 포함된 읽지 않은 이메일을 가져오고 중복 수집 방지를 위해 읽음 처리합니다."""
     service = get_gmail_service()
     query = 'subject:"[안건]" is:unread'
     results = service.users().messages().list(userId="me", q=query, maxResults=10).execute()
@@ -690,6 +704,7 @@ def fetch_unread_agenda_emails() -> str:
 
 @tool("fetch_recent_personal_emails")
 def fetch_recent_personal_emails(max_count: int = 5) -> str:
+    """받은편지함(Primary)에서 광고/소셜 메일을 제외한 최근 읽지 않은 개인/업무 이메일 최대 max_count개를 읽어옵니다."""
     service = get_gmail_service()
     query = "in:inbox is:unread -category:promotions -category:social"
     results = service.users().messages().list(userId="me", q=query, maxResults=max_count).execute()
@@ -719,6 +734,7 @@ def fetch_recent_personal_emails(max_count: int = 5) -> str:
 
 @tool("create_google_task")
 def create_google_task(title: str, notes: str = "", due_date_str: str = "") -> str:
+    """정리된 실행 항목을 Google Tasks(구글 할 일)에 등록합니다."""
     service = get_tasks_service()
     if not due_date_str:
         due_date_str = datetime.date.today().isoformat()
@@ -741,6 +757,7 @@ def send_meeting_notice_email(
     body_text: str,
     attachment_path: str = "",
 ) -> str:
+    """Google Sheets 또는 로컬 contacts.xlsx 주소록에서 수신자 명단을 읽어와 회의 안내나 리포트를 Gmail로 첨부 발송합니다."""
     recipients, source_label = load_recipient_emails(target_group)
     if not recipients:
         return f"[{target_group}] ({source_label})에서 발송여부가 'Y'인 수신자를 찾지 못했습니다."
@@ -778,6 +795,7 @@ def send_meeting_notice_email(
 
 @tool("manage_meeting_agenda")
 def manage_meeting_agenda(action: str, meeting_type: str = "임원회의", topic: str = "") -> str:
+    """정기 회의 안건을 추가하거나, 아직 완료되지 않은 '상정대기' 안건 목록만 조회합니다."""
     data = {"전체직원회의": [], "임원회의": []}
     if AGENDA_FILE.exists():
         data = json.loads(AGENDA_FILE.read_text(encoding="utf-8"))
@@ -812,6 +830,7 @@ def archive_and_record_minutes(
     meeting_date: str,
     decisions_summary: str,
 ) -> str:
+    """종료된 회의의 상정대기 안건들을 완료 처리하고 마크다운·Word 회의록에 기록한 뒤 Google Drive에 백업합니다."""
     if not AGENDA_FILE.exists():
         return "저장된 안건 파일이 없어 이관할 안건이 없습니다."
 
@@ -863,6 +882,7 @@ def archive_and_record_minutes(
 
 @tool("load_strategy_knowledge_base")
 def load_strategy_knowledge_base() -> str:
+    """strategy_knowledge_base 폴더의 전략 문서(.docx, .pdf, .pptx, .md, .txt)와 직전 리포트를 읽어옵니다."""
     collected_texts = []
     supported_exts = (".md", ".txt", ".docx", ".pdf", ".pptx")
     total_chars = 0
@@ -952,6 +972,7 @@ def load_strategy_knowledge_base() -> str:
 
 @tool("manage_strategy_topic_history")
 def manage_strategy_topic_history(action: str, topic_title: str = "", summary: str = "") -> str:
+    """매일 다룬 컴비네이션&유니온 전략 리서치 토픽 이력을 조회하거나 신규 토픽을 기록합니다."""
     history = []
     if TOPIC_HISTORY_FILE.exists():
         history = json.loads(TOPIC_HISTORY_FILE.read_text(encoding="utf-8"))
@@ -973,6 +994,7 @@ def manage_strategy_topic_history(action: str, topic_title: str = "", summary: s
 
 @tool("save_strategy_report_file")
 def save_strategy_report_file(topic_slug: str, report_markdown: str) -> str:
+    """작성된 일일 전략 고도화 리포트를 .md와 .docx로 저장하고 Google Drive에 백업합니다."""
     today_str = datetime.date.today().isoformat()
     safe_slug = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in topic_slug)[:40]
     if not safe_slug:
@@ -996,6 +1018,7 @@ def save_strategy_report_file(topic_slug: str, report_markdown: str) -> str:
 
 @tool("collect_weekly_activity_data")
 def collect_weekly_activity_data(days: int = 7) -> str:
+    """최근 지정 일수(기본 7일) 동안의 전략 리포트, 회의록, Google Tasks 내역을 취합해 주간 종합 보고서용 데이터를 반환합니다."""
     cutoff_date = datetime.date.today() - datetime.timedelta(days=days)
     cutoff_ts = time.time() - (days * 86400)
     sections = []
@@ -1077,6 +1100,7 @@ def collect_weekly_activity_data(days: int = 7) -> str:
 
 @tool("save_and_deliver_weekly_report")
 def save_and_deliver_weekly_report(report_markdown: str, target_group: str = "임원진") -> str:
+    """주간 종합 보고서를 .md/.docx로 저장하고 Drive 백업, 이메일 첨부 발송, 텔레그램 전송을 수행합니다."""
     today_str = datetime.date.today().isoformat()
     clean_md = _sanitize_text(report_markdown)
 
