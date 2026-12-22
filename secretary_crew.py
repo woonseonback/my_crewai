@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import base64
+import asyncio
 import datetime
 from email import encoders
 from email.mime.base import MIMEBase
@@ -11,12 +12,37 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 import pandas as pd
+import requests
 from dotenv import load_dotenv
 from docx import Document
 from docx.shared import Pt, RGBColor
 from docx.oxml.ns import qn
 from pypdf import PdfReader
 from pptx import Presentation
+
+# Windows Python asyncio 소켓 종료 시 발생하는 무해한 WinError 10054 로그 억제
+if sys.platform == "win32":
+    def _silence_proactor_connection_reset():
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        default_handler = loop.get_exception_handler()
+
+        def custom_exception_handler(loop, context):
+            exc = context.get("exception")
+            if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+                return
+            if default_handler:
+                default_handler(loop, context)
+            else:
+                loop.default_exception_handler(context)
+
+        loop.set_exception_handler(custom_exception_handler)
+
+    _silence_proactor_connection_reset()
 
 BASE_DIR = Path(__file__).resolve().parent
 if (BASE_DIR / ".env").exists():
@@ -38,12 +64,12 @@ from crewai import Agent, Task, Crew, Process, LLM
 from crewai.tools import tool
 from crewai_tools import SerperDevTool
 
-# 우선순위 모델 목록 (현재 정식 지원 중인 Gemini 3 시리즈 모델로 구성)
+# 우선순위 모델 목록 (서버 부하가 적은 lite 모델을 우선 배치하고 상위 flash 모델을 예비로 구성)
 FALLBACK_MODELS = [
     "gemini/gemini-3.5-flash-lite",
-    "gemini/gemini-3.8-flash",
-    "gemini/gemini-3.6-flash",
     "gemini/gemini-3.1-flash-lite",
+    "gemini/gemini-3.6-flash",
+    "gemini/gemini-3.8-flash",
 ]
 
 
@@ -60,8 +86,9 @@ gemini_llm = build_llm(FALLBACK_MODELS[0])
 
 def run_crew_with_fallback(agents: list, tasks: list):
     """
-    503(서버 과부하), 429(요청 한도 초과), 또는 404(모델 지원 종료) 발생 시
-    대기 후 재시도하거나 다음 예비 Gemini 모델로 자동 교체해 끝까지 실행합니다.
+    429(분당 토큰 한도 초과) 발생 시 60초 대기 후 재시도하고,
+    503(서버 과부하) 발생 시 점진적 대기(15초->30초->45초) 후 재시도하며,
+    404(모델 지원 종료) 발생 시 다음 예비 Gemini 모델로 즉시 교체해 끝까지 실행합니다.
     """
     last_error = None
     for model_name in FALLBACK_MODELS:
@@ -69,7 +96,7 @@ def run_crew_with_fallback(agents: list, tasks: list):
         for ag in agents:
             ag.llm = current_llm
 
-        for attempt in range(1, 3):  # 모델당 최대 2회 시도
+        for attempt in range(1, 4):
             try:
                 crew = Crew(
                     agents=agents,
@@ -80,27 +107,37 @@ def run_crew_with_fallback(agents: list, tasks: list):
             except Exception as e:
                 err_msg = str(e)
                 last_error = e
-                if (
-                    "503" in err_msg
-                    or "UNAVAILABLE" in err_msg
-                    or "429" in err_msg
-                    or "RESOURCE_EXHAUSTED" in err_msg
-                ):
-                    wait_sec = 10 * attempt
+                if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                    wait_sec = 60
                     print(
-                        f"\n⚠️ [{model_name}] 서버 혼잡(503/429) 감지 -> "
-                        f"{wait_sec}초 후 재시도합니다 ({attempt}/2)..."
+                        f"\n⚠️ [{model_name}] 분당 토큰 한도(429) 초과 -> "
+                        f"한도 초기화를 위해 {wait_sec}초 대기 후 재시도합니다 ({attempt}/3)..."
+                    )
+                    time.sleep(wait_sec)
+                elif "503" in err_msg or "UNAVAILABLE" in err_msg:
+                    wait_sec = 15 * attempt
+                    print(
+                        f"\n⚠️ [{model_name}] Google 서버 일시 혼잡(503) -> "
+                        f"{wait_sec}초 대기 후 재시도합니다 ({attempt}/3)..."
                     )
                     time.sleep(wait_sec)
                 elif "404" in err_msg or "NOT_FOUND" in err_msg:
-                    print(f"\n⚠️ [{model_name}] 모델 지원 종료(404) 감지 -> 다음 예비 모델로 즉시 전환합니다.")
+                    print(f"\n⚠️ [{model_name}] 모델 지원 종료(404) -> 다음 예비 모델로 즉시 전환합니다.")
                     break
                 else:
                     raise e
 
         print(f"🔄 [{model_name}] 다음 예비 모델로 자동 전환합니다...")
 
-    raise RuntimeError(f"모든 Gemini 예비 모델 호출에 실패했습니다. 마지막 오류: {last_error}")
+    raise RuntimeError(f"모든 Gemini 예비 모델 호출에 실패했습니다. 잠시 후 다시 실행해 주세요. (마지막 오류: {last_error})")
+
+
+def _sanitize_text(text: str) -> str:
+    """PDF/PPTX 추출 시 포함될 수 있는 깨진 UTF-16 서로게이트 문자(\ud800~\udfff) 정제"""
+    if not text:
+        return ""
+    cleaned = re.sub(r"[\ud800-\udfff]", "", text)
+    return cleaned.encode("utf-8", errors="ignore").decode("utf-8")
 
 
 # Calendar + Gmail + Google Sheets + Google Tasks + Google Drive 권한 통합
@@ -122,14 +159,13 @@ REPORT_DIR = BASE_DIR / "strategy_reports"
 REPORT_DIR.mkdir(exist_ok=True)
 TOPIC_HISTORY_FILE = BASE_DIR / "strategy_topic_history.json"
 
-# 컴비네이션&유니온 기존 전략 자료 보관 폴더 (.docx, .pdf, .pptx, .md, .txt 파일 자동 참조)
+# 컴비네이션&유니온 기존 전략 자료 보관 폴더 (.docx, .pdf, .pptx, .md, .txt 자동 참조)
 KNOWLEDGE_BASE_DIR = BASE_DIR / "strategy_knowledge_base"
 KNOWLEDGE_BASE_DIR.mkdir(exist_ok=True)
 
 CONTACTS_SHEET_ID = os.getenv("CONTACTS_SHEET_ID", "").strip()
 CONTACTS_SHEET_RANGE = "Sheet1!A:E"
 
-# Google Drive 백업 대상 폴더 ID (미설정 시 'AI_수석비서_백업' 폴더 자동 생성)
 GDRIVE_BACKUP_FOLDER_ID = os.getenv("GDRIVE_BACKUP_FOLDER_ID", "").strip()
 DEFAULT_GDRIVE_FOLDER_NAME = "AI_수석비서_백업"
 
@@ -184,10 +220,9 @@ def get_drive_service():
 
 
 # =========================================================
-# 2. Google Drive 자동 업로드/업데이트 헬퍼
+# 2. Google Drive & Telegram 직접 전송 헬퍼
 # =========================================================
 def _get_or_create_backup_folder(service) -> str:
-    """지정된 GDRIVE_BACKUP_FOLDER_ID를 반환하거나, 없으면 기본 백업 폴더를 찾아 생성"""
     if GDRIVE_BACKUP_FOLDER_ID:
         return GDRIVE_BACKUP_FOLDER_ID
 
@@ -209,10 +244,6 @@ def _get_or_create_backup_folder(service) -> str:
 
 
 def upload_docx_to_gdrive(local_file_path: Path) -> str:
-    """
-    로컬 .docx 파일을 Google Drive 백업 폴더에 업로드합니다.
-    동일 이름의 파일이 이미 폴더에 있으면 중복 생성 대신 최신 내용으로 덮어쓰기(update)합니다.
-    """
     if not local_file_path.exists():
         return f"업로드 실패: 로컬 파일이 존재하지 않습니다 ({local_file_path})"
 
@@ -254,12 +285,58 @@ def upload_docx_to_gdrive(local_file_path: Path) -> str:
         return f"Google Drive 업로드 오류({local_file_path.name}): {e}"
 
 
+def _send_text_to_telegram_direct(message_text: str) -> str:
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        return "텔레그램 전송 건너뜀 (.env에 TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_CHAT_ID 미설정)"
+
+    try:
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = {
+            "chat_id": chat_id,
+            "text": _sanitize_text(message_text)[:4000],
+            "parse_mode": "Markdown",
+        }
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.status_code == 200:
+            return "텔레그램 텍스트 브리핑 전송 완료"
+        return f"텔레그램 전송 오류({resp.status_code}): {resp.text[:200]}"
+    except Exception as e:
+        return f"텔레그램 전송 예외: {e}"
+
+
+def _send_file_to_telegram_direct(file_path: Path, caption: str = "") -> str:
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        return "텔레그램 전송 건너뜀 (.env에 TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_CHAT_ID 미설정)"
+
+    if not file_path.exists():
+        return f"텔레그램 전송 실패: 파일 없음 ({file_path.name})"
+
+    try:
+        url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
+        with file_path.open("rb") as fp:
+            resp = requests.post(
+                url,
+                data={"chat_id": chat_id, "caption": _sanitize_text(caption)[:1000]},
+                files={"document": (file_path.name, fp)},
+                timeout=30,
+            )
+        if resp.status_code == 200:
+            return f"텔레그램 문서 전송 완료: {file_path.name}"
+        return f"텔레그램 전송 오류({resp.status_code}): {resp.text[:200]}"
+    except Exception as e:
+        return f"텔레그램 전송 예외: {e}"
+
+
 # =========================================================
 # 3. Markdown -> Word(.docx) 서식 변환 헬퍼
 # =========================================================
 def _add_formatted_runs(paragraph, text: str, font_size: int = 10, base_color: RGBColor = None):
-    """**굵게** 마크다운 문법을 파싱하여 맑은 고딕 폰트로 문단에 추가"""
-    tokens = re.split(r"(\*\*.*?\*\*)", text)
+    safe_text = _sanitize_text(text)
+    tokens = re.split(r"(\*\*.*?\*\*)", safe_text)
     for token in tokens:
         if not token:
             continue
@@ -279,7 +356,6 @@ def _add_formatted_runs(paragraph, text: str, font_size: int = 10, base_color: R
 
 
 def convert_md_to_docx(md_text: str, output_docx_path: Path, doc_subtitle: str = "") -> Path:
-    """마크다운 텍스트를 깔끔한 비즈니스 보고서 서식의 .docx 파일로 변환 저장"""
     doc = Document()
 
     normal_style = doc.styles["Normal"]
@@ -291,7 +367,8 @@ def convert_md_to_docx(md_text: str, output_docx_path: Path, doc_subtitle: str =
         meta_p = doc.add_paragraph()
         _add_formatted_runs(meta_p, doc_subtitle, font_size=9, base_color=RGBColor(110, 110, 110))
 
-    for raw_line in md_text.splitlines():
+    clean_md = _sanitize_text(md_text)
+    for raw_line in clean_md.splitlines():
         line = raw_line.rstrip()
 
         if not line.strip():
@@ -414,11 +491,6 @@ def _extract_email_body(payload) -> str:
 # =========================================================
 @tool("calculate_next_meeting_dates")
 def calculate_next_meeting_dates() -> str:
-    """
-    오늘 날짜를 기준으로 다음 정기 회의의 정확한 날짜(YYYY-MM-DD)를 계산합니다.
-    1) 다음 '매월 첫째 주 월요일 전체직원회의' 날짜
-    2) 다음 '매주 임원회의' 날짜
-    """
     today = datetime.date.today()
 
     first_day_this_month = today.replace(day=1)
@@ -450,9 +522,6 @@ def calculate_next_meeting_dates() -> str:
 
 @tool("list_upcoming_events")
 def list_upcoming_events(days: int = 35) -> str:
-    """
-    오늘부터 향후 지정된 일수(days) 동안의 구글 캘린더 일정을 조회합니다.
-    """
     service = get_calendar_service()
     now = datetime.datetime.now(datetime.timezone.utc)
     time_min = now.isoformat()
@@ -480,7 +549,7 @@ def list_upcoming_events(days: int = 35) -> str:
         lines.append(
             f"- [{start}] {ev.get('summary', '(제목없음)')}{loc} | 설명: {ev.get('description', '없음')}"
         )
-    return "\n".join(lines)
+    return _sanitize_text("\n".join(lines))
 
 
 @tool("upsert_meeting_event")
@@ -491,10 +560,6 @@ def upsert_meeting_event(
     end_time: str,
     agenda_description: str,
 ) -> str:
-    """
-    특정 날짜(date_str)에 동일 제목(summary)의 정기 회의 일정이 있으면 안건 설명을 수정(patch)하고,
-    없으면 새 일정을 생성(insert)합니다.
-    """
     service = get_calendar_service()
     day_start = f"{date_str}T00:00:00+09:00"
     day_end = f"{date_str}T23:59:59+09:00"
@@ -521,7 +586,7 @@ def upsert_meeting_event(
     if target_event:
         patch_body = {
             "summary": summary,
-            "description": agenda_description,
+            "description": _sanitize_text(agenda_description),
             "start": {"dateTime": start_iso, "timeZone": "Asia/Seoul"},
             "end": {"dateTime": end_iso, "timeZone": "Asia/Seoul"},
         }
@@ -534,7 +599,7 @@ def upsert_meeting_event(
 
     insert_body = {
         "summary": summary,
-        "description": agenda_description,
+        "description": _sanitize_text(agenda_description),
         "start": {"dateTime": start_iso, "timeZone": "Asia/Seoul"},
         "end": {"dateTime": end_iso, "timeZone": "Asia/Seoul"},
     }
@@ -551,10 +616,6 @@ def create_personal_event(
     location: str = "",
     description: str = "",
 ) -> str:
-    """
-    구글 캘린더에 일반 개인일정(미팅, 약속, 출장, 병원 등)을 신규 등록합니다.
-    등록 전 해당 시간대에 겹치는 기존 일정이 있는지 먼저 확인하여 경고 메시지와 함께 안내합니다.
-    """
     service = get_calendar_service()
     start_iso = f"{date_str}T{start_time}+09:00"
     end_iso = f"{date_str}T{end_time}+09:00"
@@ -576,9 +637,9 @@ def create_personal_event(
         conflict_note = f" (※ 주의: 동시간대에 기존 일정 [{names}]과 겹칩니다)"
 
     event_body = {
-        "summary": summary,
-        "location": location,
-        "description": description,
+        "summary": _sanitize_text(summary),
+        "location": _sanitize_text(location),
+        "description": _sanitize_text(description),
         "start": {"dateTime": start_iso, "timeZone": "Asia/Seoul"},
         "end": {"dateTime": end_iso, "timeZone": "Asia/Seoul"},
     }
@@ -592,10 +653,6 @@ def create_personal_event(
 
 @tool("fetch_unread_agenda_emails")
 def fetch_unread_agenda_emails() -> str:
-    """
-    Gmail 받은편지함에서 제목에 '[안건]'이 포함된 '읽지 않은(UNREAD)' 이메일을 검색해
-    발신자, 제목, 본문 요약을 가져오고 중복 수집 방지를 위해 읽음 처리합니다.
-    """
     service = get_gmail_service()
     query = 'subject:"[안건]" is:unread'
     results = service.users().messages().list(userId="me", q=query, maxResults=10).execute()
@@ -622,9 +679,9 @@ def fetch_unread_agenda_emails() -> str:
 
         collected.append(
             {
-                "발신자": sender,
-                "제목": subject,
-                "본문내용": body_text[:600],
+                "발신자": _sanitize_text(sender),
+                "제목": _sanitize_text(subject),
+                "본문내용": _sanitize_text(body_text)[:600],
             }
         )
 
@@ -633,9 +690,6 @@ def fetch_unread_agenda_emails() -> str:
 
 @tool("fetch_recent_personal_emails")
 def fetch_recent_personal_emails(max_count: int = 5) -> str:
-    """
-    받은편지함(Primary)에서 광고/소셜 메일을 제외한 최근 읽지 않은 개인/업무 이메일 최대 max_count개를 읽어옵니다.
-    """
     service = get_gmail_service()
     query = "in:inbox is:unread -category:promotions -category:social"
     results = service.users().messages().list(userId="me", q=query, maxResults=max_count).execute()
@@ -654,9 +708,9 @@ def fetch_recent_personal_emails(max_count: int = 5) -> str:
 
         emails_data.append(
             {
-                "발신자": sender,
-                "제목": subject,
-                "본문요약": body_text[:700],
+                "발신자": _sanitize_text(sender),
+                "제목": _sanitize_text(subject),
+                "본문요약": _sanitize_text(body_text)[:700],
             }
         )
 
@@ -665,9 +719,6 @@ def fetch_recent_personal_emails(max_count: int = 5) -> str:
 
 @tool("create_google_task")
 def create_google_task(title: str, notes: str = "", due_date_str: str = "") -> str:
-    """
-    정리된 실행 항목을 Google Tasks(구글 할 일)에 오늘 할 일로 등록합니다.
-    """
     service = get_tasks_service()
     if not due_date_str:
         due_date_str = datetime.date.today().isoformat()
@@ -675,8 +726,8 @@ def create_google_task(title: str, notes: str = "", due_date_str: str = "") -> s
     due_rfc3339 = f"{due_date_str}T00:00:00.000Z"
 
     task_body = {
-        "title": title,
-        "notes": notes,
+        "title": _sanitize_text(title),
+        "notes": _sanitize_text(notes),
         "due": due_rfc3339,
     }
     created = service.tasks().insert(tasklist="@default", body=task_body).execute()
@@ -690,14 +741,6 @@ def send_meeting_notice_email(
     body_text: str,
     attachment_path: str = "",
 ) -> str:
-    """
-    Google Sheets 또는 로컬 contacts.xlsx 주소록에서 수신자 명단을 자동으로 읽어와
-    회의 안내나 전략 리포트를 Gmail로 발송합니다. attachment_path가 주어지면 해당 파일(.docx 등)을 첨부합니다.
-    - target_group: '임원진' 또는 '전직원'
-    - subject: 이메일 제목
-    - body_text: 이메일 본문 내용
-    - attachment_path: 첨부할 파일의 전체 경로 (선택)
-    """
     recipients, source_label = load_recipient_emails(target_group)
     if not recipients:
         return f"[{target_group}] ({source_label})에서 발송여부가 'Y'인 수신자를 찾지 못했습니다."
@@ -705,8 +748,8 @@ def send_meeting_notice_email(
     service = get_gmail_service()
     message = MIMEMultipart()
     message["to"] = ", ".join(recipients)
-    message["subject"] = subject
-    message.attach(MIMEText(body_text, "plain", _charset="utf-8"))
+    message["subject"] = _sanitize_text(subject)
+    message.attach(MIMEText(_sanitize_text(body_text), "plain", _charset="utf-8"))
 
     attached_info = "없음"
     if attachment_path:
@@ -735,28 +778,26 @@ def send_meeting_notice_email(
 
 @tool("manage_meeting_agenda")
 def manage_meeting_agenda(action: str, meeting_type: str = "임원회의", topic: str = "") -> str:
-    """
-    정기 회의 안건을 추가하거나, 아직 완료되지 않은 '상정대기' 안건만 조회합니다.
-    """
     data = {"전체직원회의": [], "임원회의": []}
     if AGENDA_FILE.exists():
         data = json.loads(AGENDA_FILE.read_text(encoding="utf-8"))
 
     if action == "add" and topic:
+        clean_topic = _sanitize_text(topic)
         today_str = datetime.date.today().isoformat()
         pending_topics = [
             item["topic"]
             for item in data.get(meeting_type, [])
             if item.get("status") == "상정대기"
         ]
-        if topic in pending_topics:
-            return f"[{meeting_type}] 이미 동일한 안건이 상정대기 중입니다: {topic}"
+        if clean_topic in pending_topics:
+            return f"[{meeting_type}] 이미 동일한 안건이 상정대기 중입니다: {clean_topic}"
 
         data.setdefault(meeting_type, []).append(
-            {"date": today_str, "topic": topic, "status": "상정대기"}
+            {"date": today_str, "topic": clean_topic, "status": "상정대기"}
         )
         AGENDA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        return f"[{meeting_type}] 신규 안건 상정 완료: {topic}"
+        return f"[{meeting_type}] 신규 안건 상정 완료: {clean_topic}"
 
     pending_only = {
         m_type: [item for item in items if item.get("status") == "상정대기"]
@@ -771,11 +812,6 @@ def archive_and_record_minutes(
     meeting_date: str,
     decisions_summary: str,
 ) -> str:
-    """
-    종료된 회의의 '상정대기' 안건들을 '완료(archived)' 상태로 변경하여 다음 회의 안건에서 제외하고,
-    공식 회의록 마크다운(meeting_minutes.md)과 Word 문서(meeting_minutes.docx)에 기록한 뒤
-    Google Drive 지정 폴더에도 자동 백업합니다.
-    """
     if not AGENDA_FILE.exists():
         return "저장된 안건 파일이 없어 이관할 안건이 없습니다."
 
@@ -803,7 +839,7 @@ def archive_and_record_minutes(
         f"### 1. 상정 및 의결 완료 안건 ({len(archived_topics)}건)\n"
         f"{topic_lines}\n\n"
         f"### 2. 주요 의결 사항 및 후속 조치\n"
-        f"{decisions_summary}\n\n"
+        f"{_sanitize_text(decisions_summary)}\n\n"
         f"---\n\n"
     )
 
@@ -827,21 +863,19 @@ def archive_and_record_minutes(
 
 @tool("load_strategy_knowledge_base")
 def load_strategy_knowledge_base() -> str:
-    """
-    C:\\my_crewai\\strategy_knowledge_base 폴더에 보관된 기존 컴비네이션&유니온 전략 문서
-    (.docx, .pdf, .pptx, .md, .txt)와 최근 작성된 일일 전략 리포트 요약을 읽어와
-    현재 전략의 기준점(Baseline)으로 제공합니다.
-    """
     collected_texts = []
     supported_exts = (".md", ".txt", ".docx", ".pdf", ".pptx")
+    total_chars = 0
+    max_total_chars = 9000
 
-    # 1. 지식 베이스 폴더 내 모든 지원 문서 읽기
     for file_path in sorted(KNOWLEDGE_BASE_DIR.iterdir()):
         if not file_path.is_file():
             continue
         suffix = file_path.suffix.lower()
         if suffix not in supported_exts:
             continue
+        if total_chars >= max_total_chars:
+            break
 
         text_content = ""
         try:
@@ -850,7 +884,6 @@ def load_strategy_knowledge_base() -> str:
                     text_content = file_path.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     text_content = file_path.read_text(encoding="cp949", errors="ignore")
-
             elif suffix == ".docx":
                 doc = Document(str(file_path))
                 paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
@@ -860,7 +893,6 @@ def load_strategy_knowledge_base() -> str:
                         if row_vals:
                             paragraphs.append(" | ".join(row_vals))
                 text_content = "\n".join(paragraphs)
-
             elif suffix == ".pdf":
                 reader = PdfReader(str(file_path))
                 pages_text = []
@@ -869,7 +901,6 @@ def load_strategy_knowledge_base() -> str:
                     if extracted:
                         pages_text.append(f"[p.{page_idx}] {extracted}")
                 text_content = "\n".join(pages_text)
-
             elif suffix == ".pptx":
                 prs = Presentation(str(file_path))
                 slides_text = []
@@ -885,7 +916,6 @@ def load_strategy_knowledge_base() -> str:
                                 row_vals = [cell.text.strip() for cell in row.cells if cell.text.strip()]
                                 if row_vals:
                                     slide_lines.append(" | ".join(row_vals))
-                    # 발표자 노트(Notes)도 함께 추출
                     if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
                         note_txt = slide.notes_slide.notes_text_frame.text.strip()
                         if note_txt:
@@ -893,19 +923,23 @@ def load_strategy_knowledge_base() -> str:
                     if slide_lines:
                         slides_text.append(f"[슬라이드 {slide_idx}]\n" + "\n".join(slide_lines))
                 text_content = "\n\n".join(slides_text)
-
         except Exception as e:
             text_content = f"(파일 읽기 오류: {e})"
 
-        if text_content.strip():
-            # 토큰 초과 방지를 위해 파일당 최대 4,000자까지 핵심 내용 발췌
-            collected_texts.append(f"=== [기존 전략 원문: {file_path.name}] ===\n{text_content[:4000]}")
+        clean_content = _sanitize_text(text_content).strip()
+        if clean_content:
+            remaining = max_total_chars - total_chars
+            take_len = min(1800, remaining)
+            if take_len > 100:
+                snippet = clean_content[:take_len]
+                collected_texts.append(f"=== [기존 전략 원문: {file_path.name}] ===\n{snippet}")
+                total_chars += len(snippet)
 
-    # 2. 최근 생성된 전략 리포트 2건도 함께 참조해 연속성 유지
-    recent_reports = sorted(REPORT_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]
+    recent_reports = sorted(REPORT_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]
     for rep in recent_reports:
-        rep_text = rep.read_text(encoding="utf-8")
-        collected_texts.append(f"=== [직전 생성 리포트: {rep.name}] ===\n{rep_text[:2500]}")
+        rep_text = _sanitize_text(rep.read_text(encoding="utf-8", errors="ignore"))
+        snippet = rep_text[:1500]
+        collected_texts.append(f"=== [직전 생성 리포트: {rep.name}] ===\n{snippet}")
 
     if not collected_texts:
         return (
@@ -913,44 +947,44 @@ def load_strategy_knowledge_base() -> str:
             "기존 기획서나 제안서(.docx, .pdf, .pptx, .md, .txt)를 넣어두시면 해당 내용을 기준으로 누적 고도화합니다."
         )
 
-    return "\n\n".join(collected_texts)
+    return _sanitize_text("\n\n".join(collected_texts))
 
 
 @tool("manage_strategy_topic_history")
 def manage_strategy_topic_history(action: str, topic_title: str = "", summary: str = "") -> str:
-    """
-    매일 다룬 컴비네이션&유니온 전략 리서치 토픽 이력을 조회('list')하거나 신규 토픽을 기록('add')합니다.
-    """
     history = []
     if TOPIC_HISTORY_FILE.exists():
         history = json.loads(TOPIC_HISTORY_FILE.read_text(encoding="utf-8"))
 
     if action == "add" and topic_title:
         today_str = datetime.date.today().isoformat()
-        history.append({"date": today_str, "topic": topic_title, "summary": summary})
+        history.append(
+            {
+                "date": today_str,
+                "topic": _sanitize_text(topic_title),
+                "summary": _sanitize_text(summary),
+            }
+        )
         TOPIC_HISTORY_FILE.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-        return f"전략 토픽 이력 저장 완료: [{today_str}] {topic_title}"
+        return f"전략 토픽 이력 저장 완료: [{today_str}] {_sanitize_text(topic_title)}"
 
-    return json.dumps(history[-30:], ensure_ascii=False, indent=2)
+    return _sanitize_text(json.dumps(history[-15:], ensure_ascii=False, indent=2))
 
 
 @tool("save_strategy_report_file")
 def save_strategy_report_file(topic_slug: str, report_markdown: str) -> str:
-    """
-    작성된 일일 전략 고도화 리포트를 마크다운(.md)과 Word 문서(.docx)로 저장하고,
-    Google Drive 지정 폴더에 자동으로 백업 업로드합니다.
-    """
     today_str = datetime.date.today().isoformat()
     safe_slug = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in topic_slug)[:40]
     if not safe_slug:
         safe_slug = "daily_strategy_report"
 
+    clean_md = _sanitize_text(report_markdown)
     md_path = REPORT_DIR / f"{today_str}_{safe_slug}.md"
     docx_path = REPORT_DIR / f"{today_str}_{safe_slug}.docx"
 
-    md_path.write_text(report_markdown, encoding="utf-8")
+    md_path.write_text(clean_md, encoding="utf-8")
     convert_md_to_docx(
-        report_markdown,
+        clean_md,
         docx_path,
         doc_subtitle=f"발행일: {today_str} | 컴비네이션&유니온 전략 인텔리전스 일일 리포트",
     )
@@ -958,6 +992,128 @@ def save_strategy_report_file(topic_slug: str, report_markdown: str) -> str:
     drive_status = upload_docx_to_gdrive(docx_path)
 
     return f"전략 리포트 저장 완료 | MD_PATH: {md_path} | DOCX_PATH: {docx_path} | {drive_status}"
+
+
+@tool("collect_weekly_activity_data")
+def collect_weekly_activity_data(days: int = 7) -> str:
+    cutoff_date = datetime.date.today() - datetime.timedelta(days=days)
+    cutoff_ts = time.time() - (days * 86400)
+    sections = []
+
+    weekly_reports = [
+        p
+        for p in sorted(REPORT_DIR.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)
+        if p.stat().st_mtime >= cutoff_ts
+    ]
+    if weekly_reports:
+        rep_lines = [f"### 1) 최근 {days}일 전략 고도화 리포트 ({len(weekly_reports)}건)"]
+        for rep in weekly_reports[:5]:
+            raw_txt = _sanitize_text(rep.read_text(encoding="utf-8", errors="ignore"))
+            rep_lines.append(f"--- [{rep.name}] ---\n{raw_txt[:1400]}")
+        sections.append("\n\n".join(rep_lines))
+    else:
+        sections.append(f"### 1) 최근 {days}일 전략 고도화 리포트\n- 해당 기간 내 신규 생성된 리포트가 없습니다.")
+
+    if MINUTES_FILE.exists():
+        raw_min = _sanitize_text(MINUTES_FILE.read_text(encoding="utf-8", errors="ignore"))
+        blocks = [
+            b.strip()
+            for b in re.split(r"(?=^## \[)", raw_min, flags=re.MULTILINE)
+            if b.strip().startswith("## [")
+        ]
+        recent_blocks = []
+        for b in blocks:
+            m = re.match(r"^## \[(\d{4}-\d{2}-\d{2})\]", b)
+            if m:
+                try:
+                    b_date = datetime.date.fromisoformat(m.group(1))
+                    if b_date >= cutoff_date:
+                        recent_blocks.append(b[:1200])
+                except ValueError:
+                    pass
+        if recent_blocks:
+            sections.append(
+                f"### 2) 최근 {days}일 정기 회의록 ({len(recent_blocks)}건)\n\n"
+                + "\n\n".join(recent_blocks)
+            )
+        else:
+            sections.append(f"### 2) 최근 {days}일 정기 회의록\n- 해당 기간 내 기록된 회의록이 없습니다.")
+    else:
+        sections.append(f"### 2) 최근 {days}일 정기 회의록\n- 회의록 파일(meeting_minutes.md)이 없습니다.")
+
+    try:
+        t_service = get_tasks_service()
+        tasks_res = (
+            t_service.tasks()
+            .list(tasklist="@default", showCompleted=True, showHidden=True, maxResults=50)
+            .execute()
+        )
+        all_tasks = tasks_res.get("items", [])
+        done_list, todo_list = [], []
+        for t in all_tasks:
+            title = _sanitize_text(t.get("title", "(제목없음)"))
+            status = t.get("status", "")
+            updated_raw = t.get("updated", "")[:10]
+            due_raw = t.get("due", "")[:10]
+            if status == "completed" and (not updated_raw or updated_raw >= cutoff_date.isoformat()):
+                done_list.append(f"- [완료] {title} (완료일: {updated_raw})")
+            elif status != "completed":
+                due_info = f" (마감: {due_raw})" if due_raw else ""
+                todo_list.append(f"- [미완료] {title}{due_info}")
+
+        task_section = (
+            f"### 3) Google Tasks 주간 업무 현황\n"
+            f"- 완료된 업무 ({len(done_list)}건):\n"
+            + ("\n".join(done_list[:15]) if done_list else "  (없음)")
+            + f"\n- 잔여 미완료 업무 ({len(todo_list)}건):\n"
+            + ("\n".join(todo_list[:15]) if todo_list else "  (없음)")
+        )
+        sections.append(task_section)
+    except Exception as e:
+        sections.append(f"### 3) Google Tasks 주간 업무 현황\n- 조회 오류: {e}")
+
+    return _sanitize_text("\n\n".join(sections))[:9000]
+
+
+@tool("save_and_deliver_weekly_report")
+def save_and_deliver_weekly_report(report_markdown: str, target_group: str = "임원진") -> str:
+    today_str = datetime.date.today().isoformat()
+    clean_md = _sanitize_text(report_markdown)
+
+    md_path = REPORT_DIR / f"{today_str}_weekly_summary_report.md"
+    docx_path = REPORT_DIR / f"{today_str}_weekly_summary_report.docx"
+
+    md_path.write_text(clean_md, encoding="utf-8")
+    convert_md_to_docx(
+        clean_md,
+        docx_path,
+        doc_subtitle=f"발행일: {today_str} | 주간 종합 업무·전략·회의록 보고서",
+    )
+
+    drive_res = upload_docx_to_gdrive(docx_path)
+    email_res = send_meeting_notice_email.func(
+        target_group=target_group,
+        subject=f"[주간종합보고서] {today_str} 전략·회의록·업무 통합 리포트",
+        body_text=(
+            f"안녕하세요.\n\n"
+            f"{today_str} 기준 한 주간의 전략 리포트, 정기 회의록, Google Tasks 업무 현황을 취합한 "
+            f"주간 종합 보고서({docx_path.name})를 첨부하여 공유드립니다.\n\n"
+            f"감사합니다."
+        ),
+        attachment_path=str(docx_path),
+    )
+    tg_res = _send_file_to_telegram_direct(
+        docx_path,
+        caption=f"📊 [주간 종합 보고서] {today_str}\n전략 리포트·회의록·Google Tasks 통합본입니다.",
+    )
+
+    return (
+        f"[주간 종합 보고서 처리 완료]\n"
+        f"- 로컬 파일: {docx_path.name}\n"
+        f"- Drive 백업: {drive_res}\n"
+        f"- 이메일 발송: {email_res}\n"
+        f"- 텔레그램 전송: {tg_res}"
+    )
 
 
 # =========================================================
@@ -969,13 +1125,13 @@ agenda_secretary = Agent(
     backstory="당신은 전체직원회의와 임원회의의 안건 상정부터 의결 결과 아카이빙, 드라이브 백업까지 전 과정을 관리하는 기획 비서입니다.",
     tools=[fetch_unread_agenda_emails, manage_meeting_agenda, archive_and_record_minutes],
     llm=gemini_llm,
-    max_rpm=10,
+    max_rpm=8,
     verbose=True,
 )
 
 schedule_secretary = Agent(
     role="수석 일정 · 메일 브리핑 · 할 일 총괄 비서",
-    goal="정기 회의 및 개인일정 관리, 아침 수신 메일 요약 및 Google Tasks 오늘 할 일 등록, 공식 회의 안내 및 전략 리포트(.docx 첨부) 발송을 수행한다.",
+    goal="정기 회의 및 개인일정 관리, 아침 수신 메일 요약 및 Google Tasks 오늘 할 일 등록, 공식 회의 안내 및 전략/주간 리포트(.docx 첨부) 발송을 수행한다.",
     backstory="당신은 대표이사의 하루 일정과 수신 메일, 오늘 할 일, 임원진 및 전직원 보고서 발송까지 빈틈없이 챙기는 수석 비서입니다.",
     tools=[
         calculate_next_meeting_dates,
@@ -985,9 +1141,11 @@ schedule_secretary = Agent(
         fetch_recent_personal_emails,
         create_google_task,
         send_meeting_notice_email,
+        collect_weekly_activity_data,
+        save_and_deliver_weekly_report,
     ],
     llm=gemini_llm,
-    max_rpm=10,
+    max_rpm=8,
     verbose=True,
 )
 
@@ -1010,13 +1168,13 @@ strategy_analyst = Agent(
     ),
     tools=analyst_tools,
     llm=gemini_llm,
-    max_rpm=10,
+    max_rpm=8,
     verbose=True,
 )
 
 
 # =========================================================
-# 7. 모드별 워크플로우 실행 함수 (503/429/404 자동 재시도 및 모델 폴백 적용)
+# 7. 모드별 워크플로우 실행 함수
 # =========================================================
 def mode_add_agenda(meeting_type: str, topic: str):
     task1 = Task(
@@ -1039,14 +1197,10 @@ def mode_add_agenda(meeting_type: str, topic: str):
         agent=schedule_secretary,
         context=[task1],
     )
-    return run_crew_with_fallback(
-        agents=[agenda_secretary, schedule_secretary],
-        tasks=[task1, task2],
-    )
+    return run_crew_with_fallback([agenda_secretary, schedule_secretary], [task1, task2])
 
 
 def mode_sync_agendas_to_calendar():
-    """수정·삭제된 상정대기 안건 목록을 구글 캘린더 정기 회의 일정에 즉시 동기화"""
     task1 = Task(
         description="'manage_meeting_agenda(action=\"list\")' 도구를 호출해 현재 상정대기 중인 '전체직원회의'와 '임원회의' 안건을 조회하세요.",
         expected_output="최신 상정대기 안건 목록",
@@ -1064,10 +1218,7 @@ def mode_sync_agendas_to_calendar():
         agent=schedule_secretary,
         context=[task1],
     )
-    return run_crew_with_fallback(
-        agents=[agenda_secretary, schedule_secretary],
-        tasks=[task1, task2],
-    )
+    return run_crew_with_fallback([agenda_secretary, schedule_secretary], [task1, task2])
 
 
 def mode_archive_meeting(meeting_type: str, meeting_date: str, decisions: str):
@@ -1089,10 +1240,7 @@ def mode_archive_meeting(meeting_type: str, meeting_date: str, decisions: str):
         agent=schedule_secretary,
         context=[task1],
     )
-    return run_crew_with_fallback(
-        agents=[agenda_secretary, schedule_secretary],
-        tasks=[task1, task2],
-    )
+    return run_crew_with_fallback([agenda_secretary, schedule_secretary], [task1, task2])
 
 
 def mode_briefing_only():
@@ -1111,10 +1259,7 @@ def mode_briefing_only():
         agent=schedule_secretary,
         context=[task1],
     )
-    return run_crew_with_fallback(
-        agents=[agenda_secretary, schedule_secretary],
-        tasks=[task1, task2],
-    )
+    return run_crew_with_fallback([agenda_secretary, schedule_secretary], [task1, task2])
 
 
 def mode_sync_gmail_and_optionally_notify(send_email: bool = False):
@@ -1146,10 +1291,7 @@ def mode_sync_gmail_and_optionally_notify(send_email: bool = False):
         agent=schedule_secretary,
         context=[task1],
     )
-    return run_crew_with_fallback(
-        agents=[agenda_secretary, schedule_secretary],
-        tasks=[task1, task2],
-    )
+    return run_crew_with_fallback([agenda_secretary, schedule_secretary], [task1, task2])
 
 
 def mode_send_notice_manual(target_group: str):
@@ -1169,10 +1311,7 @@ def mode_send_notice_manual(target_group: str):
         agent=schedule_secretary,
         context=[task1],
     )
-    return run_crew_with_fallback(
-        agents=[agenda_secretary, schedule_secretary],
-        tasks=[task1, task2],
-    )
+    return run_crew_with_fallback([agenda_secretary, schedule_secretary], [task1, task2])
 
 
 def mode_add_personal_event(user_request: str):
@@ -1189,10 +1328,7 @@ def mode_add_personal_event(user_request: str):
         expected_output="구글 캘린더 개인일정 등록 결과 요약",
         agent=schedule_secretary,
     )
-    return run_crew_with_fallback(
-        agents=[schedule_secretary],
-        tasks=[task],
-    )
+    return run_crew_with_fallback([schedule_secretary], [task])
 
 
 def mode_morning_email_to_tasks(max_emails: int = 5):
@@ -1208,10 +1344,7 @@ def mode_morning_email_to_tasks(max_emails: int = 5):
         expected_output="수신 메일 핵심 요약 및 Google Tasks 오늘 할 일 등록 결과 브리핑",
         agent=schedule_secretary,
     )
-    return run_crew_with_fallback(
-        agents=[schedule_secretary],
-        tasks=[task],
-    )
+    return run_crew_with_fallback([schedule_secretary], [task])
 
 
 def mode_daily_strategy_report(
@@ -1221,7 +1354,7 @@ def mode_daily_strategy_report(
 ):
     today_str = datetime.date.today().isoformat()
     search_instruction = (
-        "4. 웹 검색 도구(SerperDevTool)를 활용해 국내외 최신 사례, 핀테크/유통 솔루션, 시장 동향을 2~3회 검색하여 구체적인 근거를 확보하세요.\n"
+        "4. 웹 검색 도구(SerperDevTool)를 활용해 국내외 최신 사례, 핀테크/유통 솔루션, 시장 동향을 1~2회 핵심만 간결하게 검색하여 근거를 확보하세요.\n"
         if search_tool
         else "4. 보유한 전자금융·가맹점 연합·핀테크 산업 지식을 총동원해 구체적인 국내외 유사 사례와 솔루션 메커니즘을 도출하세요.\n"
     )
@@ -1289,10 +1422,125 @@ def mode_daily_strategy_report(
         context=[task_report],
     )
 
-    return run_crew_with_fallback(
-        agents=[strategy_analyst, agenda_secretary, schedule_secretary],
-        tasks=[task_research, task_report, task_deliver],
+    return run_crew_with_fallback([strategy_analyst, agenda_secretary, schedule_secretary], [task_research, task_report, task_deliver])
+
+
+def mode_weekly_summary_report(days: int = 7, target_group: str = "임원진"):
+    today_str = datetime.date.today().isoformat()
+    task_compile = Task(
+        description=(
+            f"오늘 날짜는 {today_str}입니다.\n"
+            f"1. 'collect_weekly_activity_data(days={days})' 도구를 호출해 최근 {days}일간의 전략 리포트, 회의록, Google Tasks 데이터를 모두 가져오세요.\n"
+            "2. 대표이사 및 임원진 보고용 [주간 종합 보고서] 마크다운 문서를 작성하세요.\n"
+            "   필수 목차:\n"
+            "   - # 주간 종합 보고서 (기간 표기)\n"
+            "   - ## 1. 주간 핵심 성과 요약 (Executive Summary)\n"
+            "   - ## 2. 컴비네이션&유니온 전략 리포트 주요 인사이트\n"
+            "   - ## 3. 정기 회의록 의결 사항 및 후속 조치\n"
+            "   - ## 4. Google Tasks 완료 및 이월(미완료) 업무 현황\n"
+            "   - ## 5. 차주 우선 실행 과제 (Action Plan)\n"
+            f"3. 작성이 끝나면 반드시 'save_and_deliver_weekly_report(report_markdown=..., target_group=\"{target_group}\")' 도구를 호출해 "
+            "Word(.docx) 저장, Drive 백업, 이메일 첨부 발송, 텔레그램 전송을 완료하고 최종 결과를 보고하세요."
+        ),
+        expected_output="주간 종합 보고서 저장(.docx), Google Drive 백업, 이메일 및 텔레그램 발송 완료 결과",
+        agent=schedule_secretary,
     )
+    return run_crew_with_fallback([schedule_secretary], [task_compile])
+
+
+def mode_evening_briefing(send_telegram: bool = True) -> str:
+    today = datetime.date.today()
+    tomorrow = today + datetime.timedelta(days=1)
+    tomorrow_str = tomorrow.isoformat()
+
+    lines = [
+        f"🌆 *[퇴근 전 브리핑 | {today.isoformat()}]*",
+        "",
+    ]
+
+    try:
+        cal_service = get_calendar_service()
+        t_min = f"{tomorrow_str}T00:00:00+09:00"
+        t_max = f"{tomorrow_str}T23:59:59+09:00"
+        events = (
+            cal_service.events()
+            .list(
+                calendarId="primary",
+                timeMin=t_min,
+                timeMax=t_max,
+                singleEvents=True,
+                orderBy="startTime",
+            )
+            .execute()
+            .get("items", [])
+        )
+        lines.append(f"📅 *내일 일정 ({tomorrow_str}) - {len(events)}건*")
+        if not events:
+            lines.append("- 등록된 일정이 없습니다.")
+        else:
+            for ev in events:
+                start_raw = ev["start"].get("dateTime", ev["start"].get("date", ""))
+                time_label = start_raw[11:16] if "T" in start_raw else "종일"
+                title = _sanitize_text(ev.get("summary", "(제목없음)"))
+                loc = f" ({_sanitize_text(ev['location'])})" if ev.get("location") else ""
+                lines.append(f"- `{time_label}` {title}{loc}")
+    except Exception as e:
+        lines.append(f"📅 *내일 일정 조회 오류:* {e}")
+
+    lines.append("")
+
+    try:
+        t_service = get_tasks_service()
+        tasks = (
+            t_service.tasks()
+            .list(tasklist="@default", showCompleted=False, maxResults=15)
+            .execute()
+            .get("items", [])
+        )
+        lines.append(f"📝 *미완료 Google Tasks - {len(tasks)}건*")
+        if not tasks:
+            lines.append("- 남은 할 일이 없습니다. 고생하셨습니다!")
+        else:
+            for idx, item in enumerate(tasks, 1):
+                title = _sanitize_text(item.get("title", "(제목없음)"))
+                due_raw = item.get("due", "")[:10]
+                due_str = f" (마감: {due_raw})" if due_raw else ""
+                lines.append(f"{idx}. {title}{due_str}")
+    except Exception as e:
+        lines.append(f"📝 *Google Tasks 조회 오류:* {e}")
+
+    lines.append("")
+
+    try:
+        pending_agendas = {"전체직원회의": [], "임원회의": []}
+        if AGENDA_FILE.exists():
+            raw_data = json.loads(AGENDA_FILE.read_text(encoding="utf-8"))
+            for m_type in ("임원회의", "전체직원회의"):
+                pending_agendas[m_type] = [
+                    item for item in raw_data.get(m_type, []) if item.get("status") == "상정대기"
+                ]
+
+        total_pending = len(pending_agendas["임원회의"]) + len(pending_agendas["전체직원회의"])
+        lines.append(f"📋 *대기 중인 회의 안건 - 총 {total_pending}건*")
+        if total_pending == 0:
+            lines.append("- 현재 상정대기 중인 안건이 없습니다.")
+        else:
+            for m_type in ("임원회의", "전체직원회의"):
+                items = pending_agendas[m_type]
+                if items:
+                    lines.append(f"- *[{m_type}]* ({len(items)}건)")
+                    for it in items[:5]:
+                        lines.append(f"  · {_sanitize_text(it.get('topic', ''))}")
+    except Exception as e:
+        lines.append(f"📋 *대기 안건 조회 오류:* {e}")
+
+    summary_text = "\n".join(lines)
+
+    if send_telegram:
+        tg_status = _send_text_to_telegram_direct(summary_text)
+        return f"{summary_text}\n\n---\n{tg_status}"
+
+    return summary_text
 
 
 # =========================================================
@@ -1326,18 +1574,13 @@ def export_and_backup_all_docs():
 
 
 # =========================================================
-# 9. 실행 진입점 (대화형 메뉴 + 언제든 처음 메뉴 복귀 지원)
+# 9. 실행 진입점 (대화형 메뉴 + 스케줄러 CLI 플래그)
 # =========================================================
 class BackToMenu(Exception):
-    """세부 입력 중 메인 메뉴로 즉시 복귀하기 위한 내부 예외"""
     pass
 
 
 def prompt_or_back(message: str, default: str = None) -> str:
-    """
-    사용자 입력을 받되 '0', 'q', '취소', '처음', '이전' 입력 시 즉시 BackToMenu 예외를 발생시켜
-    현재 단계를 중단하고 메인 메뉴로 되돌아갑니다.
-    """
     val = input(message).strip()
     if val.lower() in ("0", "q", "취소", "처음", "이전"):
         raise BackToMenu()
@@ -1351,7 +1594,7 @@ def main_menu():
 
     while True:
         print("\n" + "=" * 72)
-        print("   🤖 AI 수석 비서 & 전략 인텔리전스 에이전트 (PDF·PPTX 지식베이스 통합본)")
+        print("   🤖 AI 수석 비서 & 전략 인텔리전스 에이전트 (최종 통합본)")
         print("   ※ 작업 진행 중 언제든 '0' 또는 'q' 입력 시 메인 메뉴로 복귀")
         print("=" * 72)
         print("  1. 새 안건 수동 상정 및 구글 캘린더 자동 반영")
@@ -1365,9 +1608,12 @@ def main_menu():
         print("  9. 컴비네이션&유니온 전략 리포트(.docx) 생성 -> Drive 백업 -> 메일 발송")
         print(" 10. 기존 전략 리포트·회의록 전체 Word(.docx) 변환 -> Drive 백업 -> 메일 발송")
         print(" 11. 상정대기 회의 안건 조회 · 수정 · 삭제 (캘린더 자동 동기화)")
+        print(" 12. 작성된 회의록 아카이브 조회 및 키워드 검색")
+        print(" 13. 주간 종합 보고서(.docx) 생성 -> Drive 백업 -> 이메일·텔레그램 발송")
+        print(" 14. 퇴근 전 브리핑 (내일 일정 + 미완료 할 일 + 대기 안건) 텔레그램 발송")
         print("=" * 72)
 
-        choice = input("원하는 작업 번호를 입력하세요 (1~11): ").strip()
+        choice = input("원하는 작업 번호를 입력하세요 (1~14): ").strip()
 
         try:
             if choice == "1":
@@ -1438,7 +1684,7 @@ def main_menu():
                     for f in KNOWLEDGE_BASE_DIR.iterdir()
                     if f.is_file() and f.suffix.lower() in (".docx", ".pdf", ".pptx", ".md", ".txt")
                 ]
-                print(f"ℹ️ 현재 참조 중인 전략 원문({KNOWLEDGE_BASE_DIR.name}): {kb_files if kb_files else '없음 (폴더에 .docx/.pdf/.pptx/.md/.txt 파일을 넣으면 자동 참조됩니다)'}")
+                print(f"ℹ️ 현재 참조 중인 전략 원문({KNOWLEDGE_BASE_DIR.name}): {kb_files if kb_files else '없음'}")
                 custom_t = prompt_or_back("특정 주제를 직접 지정하려면 입력 (엔터 시 AI가 신규 토픽 자동 발굴): ", default="")
                 g_choice = prompt_or_back("리포트 발송 대상 선택 (1: 임원진 / 2: 전직원, 엔터 시 기본 임원진): ", default="1")
                 target = "전직원" if g_choice == "2" else "임원진"
@@ -1539,7 +1785,6 @@ def main_menu():
                     removed = all_items.pop(target_real_idx)
                     AGENDA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                     print(f"\n🗑️ 안건 삭제 완료: '{removed['topic']}'")
-
                 else:
                     print("⚠️ 1 또는 2를 입력해 주세요.")
                     continue
@@ -1549,8 +1794,51 @@ def main_menu():
                     print("\n⏳ 구글 캘린더 회의 일정에 최신 안건표를 반영 중입니다...\n")
                     print(mode_sync_agendas_to_calendar())
 
+            elif choice == "12":
+                print("\n[12. 작성된 회의록 아카이브 조회 및 검색] (취소: 0 또는 q)")
+                if not MINUTES_FILE.exists():
+                    print(f"\n⚠️ 아직 작성된 회의록 파일({MINUTES_FILE.name})이 없습니다.")
+                    continue
+
+                raw_md = MINUTES_FILE.read_text(encoding="utf-8")
+                blocks = [
+                    b.strip()
+                    for b in re.split(r"(?=^## \[)", raw_md, flags=re.MULTILINE)
+                    if b.strip().startswith("## [")
+                ]
+                blocks.reverse()
+
+                if not blocks:
+                    print("\nℹ️ 기록된 회의록 항목이 없습니다.")
+                    continue
+
+                kw = prompt_or_back("검색할 키워드 또는 날짜 입력 (전체 최신 5건 보기는 엔터): ", default="")
+                matched = [b for b in blocks if not kw or kw.lower() in b.lower()]
+
+                if not matched:
+                    print(f"\n⚠️ '{kw}'와 일치하는 회의록이 없습니다.")
+                    continue
+
+                print(f"\n📖 조회된 회의록: 총 {len(matched)}건 (최신순 최대 5건 표시)\n" + "=" * 68)
+                for entry in matched[:5]:
+                    print(entry)
+                    print("=" * 68)
+
+            elif choice == "13":
+                print("\n[13. 주간 종합 보고서 생성 및 이메일·텔레그램 발송] (취소: 0 또는 q)")
+                days_in = prompt_or_back("취합할 최근 일수 (엔터 시 기본 7일): ", default="7")
+                days_val = int(days_in) if days_in.isdigit() else 7
+                g_choice = prompt_or_back("이메일 발송 대상 선택 (1: 임원진 / 2: 전직원, 엔터 시 기본 임원진): ", default="1")
+                target = "전직원" if g_choice == "2" else "임원진"
+                print(f"\n⏳ 최근 {days_val}일간 전략 리포트·회의록·Google Tasks를 취합해 발송 중입니다...\n")
+                print(mode_weekly_summary_report(days=days_val, target_group=target))
+
+            elif choice == "14":
+                print("\n[14. 퇴근 전 브리핑 조회 및 텔레그램 발송]")
+                print(mode_evening_briefing(send_telegram=True))
+
             else:
-                print("⚠️ 1~11 사이의 번호를 입력해 주세요.")
+                print("⚠️ 1~14 사이의 번호를 입력해 주세요.")
 
         except BackToMenu:
             print("\n↩️ 현재 작업을 취소하고 맨 처음 메인 메뉴로 돌아갑니다.")
@@ -1583,6 +1871,22 @@ if __name__ == "__main__":
         res = mode_daily_strategy_report(custom_topic="", auto_register_agenda=True, target_group="임원진")
         with log_path.open("a", encoding="utf-8") as f:
             f.write(f"\n=== [{now_str}] 일일 전략 고도화 리포트 실행 결과 ===\n{res}\n")
+        print(res)
+
+    elif arg == "--weekly":
+        log_path = BASE_DIR / "weekly_report.log"
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        res = mode_weekly_summary_report(days=7, target_group="임원진")
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"\n=== [{now_str}] 주간 종합 보고서 자동 실행 결과 ===\n{res}\n")
+        print(res)
+
+    elif arg == "--evening":
+        log_path = BASE_DIR / "evening_briefing.log"
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        res = mode_evening_briefing(send_telegram=True)
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"\n=== [{now_str}] 저녁 6시 퇴근 전 브리핑 실행 결과 ===\n{res}\n")
         print(res)
 
     else:
