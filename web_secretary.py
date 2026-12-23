@@ -1,7 +1,6 @@
 import datetime
 import json
 import os
-import re
 import threading
 import time
 import streamlit as st
@@ -9,9 +8,10 @@ import streamlit as st
 from secretary_crew import (
     AGENDA_FILE,
     MINUTES_DOCX_FILE,
-    MINUTES_FILE,
     REPORT_DIR,
+    add_manual_minute_entry,
     export_and_backup_all_docs,
+    load_minutes_entries,
     mode_add_agenda,
     mode_add_personal_event,
     mode_archive_meeting,
@@ -23,6 +23,7 @@ from secretary_crew import (
     mode_sync_agendas_to_calendar,
     mode_sync_gmail_and_optionally_notify,
     mode_weekly_summary_report,
+    save_minutes_entries,
 )
 
 st.set_page_config(
@@ -37,33 +38,8 @@ def _shutdown_server_after_delay(delay_sec: float = 1.0):
     os._exit(0)
 
 
-def _parse_minutes_entries() -> list[dict]:
-    if not MINUTES_FILE.exists():
-        return []
-
-    raw_md = MINUTES_FILE.read_text(encoding="utf-8")
-    blocks = re.split(r"(?=^## \[)", raw_md, flags=re.MULTILINE)
-    entries = []
-    for block in blocks:
-        text = block.strip()
-        if not text.startswith("## ["):
-            continue
-        first_line = text.splitlines()[0]
-        header_title = first_line.replace("## ", "").strip()
-        m_type = "임원회의" if "임원회의" in header_title else ("전체직원회의" if "전체직원회의" in header_title else "기타")
-        entries.append(
-            {
-                "header": header_title,
-                "meeting_type": m_type,
-                "body": text,
-            }
-        )
-    entries.reverse()
-    return entries
-
-
 # =========================================================
-# 상단 타이틀 및 우측 종료 버튼
+# 상단 타이틀 및 우측 서버 종료 버튼
 # =========================================================
 head_col1, head_col2 = st.columns([5, 1])
 with head_col1:
@@ -83,7 +59,7 @@ with head_col2:
 tab1, tab2, tab3, tab4 = st.tabs(
     [
         "📊 브리핑 & 전략/주간 리포트",
-        "📋 회의 안건 · 회의록 조회/관리",
+        "📋 회의 안건 · 회의록 추가/수정/관리",
         "📅 개인일정 & 아침 메일·할 일",
         "📁 Word(.docx) 다운로드 & Drive 백업",
     ]
@@ -147,7 +123,7 @@ with tab1:
         st.markdown(e_res)
 
 # =========================================================
-# 탭 2: 회의 안건 상정 / 수정·삭제 / 회의록 이관 / 작성된 회의록 조회
+# 탭 2: 회의 안건 상정 / 수정·삭제 / 회의록 이관 / 회의록 직접 추가·수정·삭제
 # =========================================================
 with tab2:
     c1, c2 = st.columns(2)
@@ -232,7 +208,7 @@ with tab2:
     st.divider()
     m_head_col, m_dl_col = st.columns([4, 1])
     with m_head_col:
-        st.subheader("📖 작성된 회의록 아카이브 조회 및 검색")
+        st.subheader("📖 주간회의·임원회의록 직접 추가 · 수정 · 검색")
     with m_dl_col:
         if MINUTES_DOCX_FILE.exists():
             with MINUTES_DOCX_FILE.open("rb") as m_fp:
@@ -244,13 +220,36 @@ with tab2:
                     use_container_width=True,
                 )
 
-    minutes_entries = _parse_minutes_entries()
+    # ── [신규] 회의록 직접 추가 폼 ──
+    with st.expander("➕ 새 주간회의 / 임원회의록 직접 작성(추가)하기", expanded=False):
+        with st.form("add_minute_form", clear_on_submit=True):
+            am_col1, am_col2 = st.columns(2)
+            with am_col1:
+                am_type = st.selectbox("회의 구분", ["임원회의", "전체직원회의", "주간회의"], key="am_type_sel")
+            with am_col2:
+                am_date = st.date_input("회의 날짜", value=datetime.date.today(), key="am_date_sel")
+            am_topics = st.text_area("상정 및 논의 안건 (한 줄에 하나씩 입력)", height=100, key="am_topics_in")
+            am_decisions = st.text_area("주요 의결 사항 및 후속 조치", height=120, key="am_decisions_in")
+            am_drive = st.checkbox("저장 시 Word(.docx) 자동 변환 및 Google Drive 백업", value=True, key="am_drive_chk")
+            if st.form_submit_button("💾 새 회의록 등록", type="primary", use_container_width=True):
+                if not am_topics.strip() and not am_decisions.strip():
+                    st.warning("안건 또는 의결 사항을 입력해 주세요.")
+                else:
+                    with st.spinner("회의록 등록 및 Word/Drive 반영 중..."):
+                        msg = add_manual_minute_entry(
+                            am_type, am_date.isoformat(), am_topics, am_decisions, sync_drive=am_drive
+                        )
+                    st.success(msg)
+                    st.rerun()
+
+    # ── [조회 · 검색 · 수정 · 삭제] ──
+    minutes_entries = load_minutes_entries()
     if not minutes_entries:
         st.info("아직 작성된 회의록(meeting_minutes.md)이 없습니다.")
     else:
         f_col1, f_col2 = st.columns([1, 2])
         with f_col1:
-            filter_type = st.selectbox("회의 구분 필터", ["전체", "임원회의", "전체직원회의"], key="minutes_filter_type")
+            filter_type = st.selectbox("회의 구분 필터", ["전체", "임원회의", "전체직원회의", "주간회의"], key="minutes_filter_type")
         with f_col2:
             search_kw = st.text_input(
                 "회의록 키워드 검색",
@@ -258,20 +257,45 @@ with tab2:
                 key="minutes_search_kw",
             )
 
-        filtered_entries = [
-            e
-            for e in minutes_entries
+        filtered_with_idx = [
+            (real_idx, e)
+            for real_idx, e in enumerate(minutes_entries)
             if (filter_type == "전체" or e["meeting_type"] == filter_type)
             and (not search_kw.strip() or search_kw.strip().lower() in e["body"].lower())
         ]
 
-        st.caption(f"총 {len(minutes_entries)}건 중 {len(filtered_entries)}건의 회의록이 조회되었습니다 (최신순).")
-        if not filtered_entries:
+        st.caption(f"총 {len(minutes_entries)}건 중 {len(filtered_with_idx)}건이 조회되었습니다 (최신순).")
+        if not filtered_with_idx:
             st.warning("검색 조건에 일치하는 회의록이 없습니다.")
         else:
-            for idx, entry in enumerate(filtered_entries):
-                with st.expander(f"📌 {entry['header']}", expanded=(idx == 0)):
-                    st.markdown(entry["body"])
+            for disp_idx, (real_idx, entry) in enumerate(filtered_with_idx):
+                with st.expander(f"📌 {entry['header']}", expanded=(disp_idx == 0)):
+                    edited_body = st.text_area(
+                        "회의록 내용 (직접 수정 가능)",
+                        value=entry["body"],
+                        height=220,
+                        key=f"edit_min_body_{real_idx}",
+                    )
+                    eb1, eb2 = st.columns([3, 1])
+                    with eb1:
+                        if st.button(
+                            "✏️ 수정 내용 저장 (+ Word/Drive 반영)",
+                            key=f"save_min_{real_idx}",
+                            use_container_width=True,
+                            type="primary",
+                        ):
+                            minutes_entries[real_idx]["body"] = edited_body.strip()
+                            with st.spinner("수정 내용 저장 및 Word/Drive 갱신 중..."):
+                                save_msg = save_minutes_entries(minutes_entries, sync_drive=True)
+                            st.success(save_msg)
+                            st.rerun()
+                    with eb2:
+                        if st.button("🗑️ 삭제", key=f"del_min_{real_idx}", use_container_width=True):
+                            minutes_entries.pop(real_idx)
+                            with st.spinner("삭제 반영 및 Word/Drive 갱신 중..."):
+                                del_msg = save_minutes_entries(minutes_entries, sync_drive=True)
+                            st.success(f"삭제 완료 | {del_msg}")
+                            st.rerun()
 
 # =========================================================
 # 탭 3: 자연어 개인일정 등록 & 아침 메일 -> Google Tasks
