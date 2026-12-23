@@ -1568,8 +1568,84 @@ def mode_evening_briefing(send_telegram: bool = True) -> str:
 
 
 # =========================================================
-# 8. 기존 마크다운 리포트/회의록 일괄 .docx 변환 및 Google Drive 백업 유틸리티
+# 8. 회의록 직접 추가·수정·삭제 및 마크다운/Word/Drive 일괄 백업 유틸리티
 # =========================================================
+def _rebuild_minutes_docx_and_backup() -> str:
+    """meeting_minutes.md 전체 내용을 다시 Word(.docx)로 변환하고 Google Drive에 백업합니다."""
+    if not MINUTES_FILE.exists():
+        return "회의록 파일(meeting_minutes.md)이 없습니다."
+    full_md = MINUTES_FILE.read_text(encoding="utf-8")
+    convert_md_to_docx(
+        full_md,
+        MINUTES_DOCX_FILE,
+        doc_subtitle=f"최종 업데이트: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} | 자동 생성 회의록 아카이브",
+    )
+    return upload_docx_to_gdrive(MINUTES_DOCX_FILE)
+
+
+def load_minutes_entries() -> list[dict]:
+    """meeting_minutes.md를 개별 회의록 블록 리스트(최신순)로 파싱해 반환합니다."""
+    if not MINUTES_FILE.exists():
+        return []
+    raw_md = _sanitize_text(MINUTES_FILE.read_text(encoding="utf-8"))
+    blocks = re.split(r"(?=^## \[)", raw_md, flags=re.MULTILINE)
+    entries = []
+    for block in blocks:
+        text = block.strip()
+        if not text.startswith("## ["):
+            continue
+        first_line = text.splitlines()[0]
+        header_title = first_line.replace("## ", "").strip()
+        m_type = "임원회의" if "임원회의" in header_title else ("전체직원회의" if "전체직원회의" in header_title else "주간회의")
+        entries.append(
+            {
+                "header": header_title,
+                "meeting_type": m_type,
+                "body": text,
+            }
+        )
+    entries.reverse()
+    return entries
+
+
+def save_minutes_entries(entries: list[dict], sync_drive: bool = True) -> str:
+    """수정·추가·삭제된 회의록 리스트(최신순)를 원본 시간순으로 meeting_minutes.md에 저장하고 .docx/Drive를 갱신합니다."""
+    ordered = list(reversed(entries))
+    header = "# 정기 회의록 아카이브\n\n"
+    body_parts = []
+    for e in ordered:
+        b = _sanitize_text(e["body"]).strip()
+        if not b.endswith("---"):
+            b = f"{b}\n\n---"
+        body_parts.append(b)
+    MINUTES_FILE.write_text(header + "\n\n".join(body_parts) + "\n\n", encoding="utf-8")
+
+    if sync_drive:
+        drive_msg = _rebuild_minutes_docx_and_backup()
+        return f"회의록 저장 및 Word(.docx) 갱신 완료 ({drive_msg})"
+    return "회의록 마크다운(.md) 저장 완료"
+
+
+def add_manual_minute_entry(meeting_type: str, meeting_date: str, topics_text: str, decisions_text: str, sync_drive: bool = True) -> str:
+    """주간회의/임원회의록을 수동으로 신규 추가합니다."""
+    topic_lines = "\n".join(
+        [f"- {line.strip().lstrip('-').strip()}" for line in topics_text.splitlines() if line.strip()]
+    ) or "- (별도 기재 없음)"
+    count = len([l for l in topics_text.splitlines() if l.strip()])
+
+    new_body = (
+        f"## [{meeting_date}] {meeting_type} 회의록\n"
+        f"### 1. 상정 및 논의 안건 ({count}건)\n"
+        f"{topic_lines}\n\n"
+        f"### 2. 주요 의결 사항 및 후속 조치\n"
+        f"{_sanitize_text(decisions_text).strip()}\n\n"
+        f"---"
+    )
+    entries = load_minutes_entries()
+    entries.insert(0, {"header": f"[{meeting_date}] {meeting_type} 회의록", "meeting_type": meeting_type, "body": new_body})
+    return save_minutes_entries(entries, sync_drive=sync_drive)
+
+
 def export_and_backup_all_docs():
     results = []
 
@@ -1635,9 +1711,10 @@ def main_menu():
         print(" 12. 작성된 회의록 아카이브 조회 및 키워드 검색")
         print(" 13. 주간 종합 보고서(.docx) 생성 -> Drive 백업 -> 이메일·텔레그램 발송")
         print(" 14. 퇴근 전 브리핑 (내일 일정 + 미완료 할 일 + 대기 안건) 텔레그램 발송")
+        print(" 15. 주간회의·임원회의록 직접 추가 · 삭제 (+ Word/Drive 반영)")
         print("=" * 72)
 
-        choice = input("원하는 작업 번호를 입력하세요 (1~14): ").strip()
+        choice = input("원하는 작업 번호를 입력하세요 (1~15): ").strip()
 
         try:
             if choice == "1":
@@ -1820,24 +1897,13 @@ def main_menu():
 
             elif choice == "12":
                 print("\n[12. 작성된 회의록 아카이브 조회 및 검색] (취소: 0 또는 q)")
-                if not MINUTES_FILE.exists():
-                    print(f"\n⚠️ 아직 작성된 회의록 파일({MINUTES_FILE.name})이 없습니다.")
-                    continue
-
-                raw_md = MINUTES_FILE.read_text(encoding="utf-8")
-                blocks = [
-                    b.strip()
-                    for b in re.split(r"(?=^## \[)", raw_md, flags=re.MULTILINE)
-                    if b.strip().startswith("## [")
-                ]
-                blocks.reverse()
-
-                if not blocks:
+                entries = load_minutes_entries()
+                if not entries:
                     print("\nℹ️ 기록된 회의록 항목이 없습니다.")
                     continue
 
                 kw = prompt_or_back("검색할 키워드 또는 날짜 입력 (전체 최신 5건 보기는 엔터): ", default="")
-                matched = [b for b in blocks if not kw or kw.lower() in b.lower()]
+                matched = [e for e in entries if not kw or kw.lower() in e["body"].lower()]
 
                 if not matched:
                     print(f"\n⚠️ '{kw}'와 일치하는 회의록이 없습니다.")
@@ -1845,7 +1911,7 @@ def main_menu():
 
                 print(f"\n📖 조회된 회의록: 총 {len(matched)}건 (최신순 최대 5건 표시)\n" + "=" * 68)
                 for entry in matched[:5]:
-                    print(entry)
+                    print(entry["body"])
                     print("=" * 68)
 
             elif choice == "13":
@@ -1861,8 +1927,36 @@ def main_menu():
                 print("\n[14. 퇴근 전 브리핑 조회 및 텔레그램 발송]")
                 print(mode_evening_briefing(send_telegram=True))
 
+            elif choice == "15":
+                print("\n[15. 주간회의·임원회의록 직접 추가 · 삭제] (취소: 0 또는 q)")
+                act = prompt_or_back("작업 선택 (1: 새 회의록 직접 추가 / 2: 기존 회의록 삭제): ")
+                if act == "1":
+                    m_sel = prompt_or_back("회의 구분 (1: 전체직원회의(주간회의) / 2: 임원회의): ")
+                    m_type = "임원회의" if m_sel == "2" else "전체직원회의"
+                    today_def = datetime.date.today().isoformat()
+                    m_date = prompt_or_back(f"회의 날짜 (엔터 시 {today_def}): ", default=today_def)
+                    topics = prompt_or_back("논의 안건 (줄바꿈 대신 쉼표로 구분 입력): ").replace(",", "\n")
+                    decisions = prompt_or_back("주요 의결 사항 및 후속 조치: ")
+                    print(add_manual_minute_entry(m_type, m_date, topics, decisions, sync_drive=True))
+                elif act == "2":
+                    entries = load_minutes_entries()
+                    if not entries:
+                        print("⚠️ 등록된 회의록이 없습니다.")
+                        continue
+                    for idx, e in enumerate(entries, 1):
+                        print(f"  {idx}. {e['header']}")
+                    del_no = prompt_or_back(f"삭제할 번호 선택 (1~{len(entries)}): ")
+                    if del_no.isdigit() and 1 <= int(del_no) <= len(entries):
+                        removed = entries.pop(int(del_no) - 1)
+                        print(f"🗑️ 삭제 완료: {removed['header']}")
+                        print(save_minutes_entries(entries, sync_drive=True))
+                    else:
+                        print("⚠️ 잘못된 번호입니다.")
+                else:
+                    print("⚠️ 1 또는 2를 입력해 주세요.")
+
             else:
-                print("⚠️ 1~14 사이의 번호를 입력해 주세요.")
+                print("⚠️ 1~15 사이의 번호를 입력해 주세요.")
 
         except BackToMenu:
             print("\n↩️ 현재 작업을 취소하고 맨 처음 메인 메뉴로 돌아갑니다.")
